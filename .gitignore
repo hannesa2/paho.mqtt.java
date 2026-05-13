@@ -16,6 +16,8 @@ org.eclipse.paho.client.mqttv3.test/TakeOverClient-*
 # External tool builders
 .externalToolBuilders/
 
+build
+
 # Locally stored "Eclipse launch configurations"
 *.launch
 
