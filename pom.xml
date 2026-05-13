@@ -129,6 +129,7 @@
                     <configuration>
                         <javadocExecutable>/usr/bin/javadoc</javadocExecutable>
                         <source>8</source>
+                        <doclint>none</doclint>
                     </configuration>
                 </plugin>
                 <plugin>
