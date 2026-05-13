@@ -11,17 +11,16 @@ jobs:
     strategy:
       matrix:
         os: [ ubuntu-latest ]
-        java: [ 11 ]
+        java: [ 17 ]
       fail-fast: false
       max-parallel: 4
     name: Build
     steps:
       - uses: actions/checkout@v2
-      - name: Set up JDK ${{ matrix.java }} ${{ matrix.os }}
-        uses: actions/setup-java@v1
+      - uses: actions/setup-java@v5
         with:
+          distribution: 'zulu'
           java-version: ${{ matrix.java }}
-          java-package: jdk
       - uses: gradle/actions/wrapper-validation@v3
       - name: Package with Maven skip tests
         run: mvn -B package --file pom.xml -DskipTests

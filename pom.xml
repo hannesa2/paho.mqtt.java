@@ -8,14 +8,14 @@
 
     <properties>
         <!-- source & target java version for MQTT Client -->
-        <maven.compiler.source>11</maven.compiler.source>
-        <maven.compiler.target>11</maven.compiler.target>
-        <mqttclient.java.version>11</mqttclient.java.version>
+        <maven.compiler.source>17</maven.compiler.source>
+        <maven.compiler.target>17</maven.compiler.target>
+        <mqttclient.java.version>17</mqttclient.java.version>
         <!-- source & target java version for others modules -->
-        <java.version>11</java.version>
+        <java.version>17</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <build.level>${maven.build.timestamp}</build.level>
-        <tycho.version>1.7.0</tycho.version>
+        <tycho.version>4.0.9</tycho.version>
         <junit.version>4.12</junit.version>
         <javadoc.version>3.2.0</javadoc.version>
         <mvnsource.version>3.2.0</mvnsource.version>
@@ -129,6 +129,7 @@
                     <configuration>
                         <javadocExecutable>/usr/bin/javadoc</javadocExecutable>
                         <source>8</source>
+                        <doclint>none</doclint>
                     </configuration>
                 </plugin>
                 <plugin>
