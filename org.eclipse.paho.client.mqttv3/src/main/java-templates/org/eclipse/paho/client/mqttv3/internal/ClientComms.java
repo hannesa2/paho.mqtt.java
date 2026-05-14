@@ -160,11 +160,13 @@ public class ClientComms {
 
 		try {
 			// Persist if needed and send the message
-			this.clientState.send(message, token);
+			if (this.clientState != null)
+			   this.clientState.send(message, token);
 		} catch(MqttException e) {
 			token.internalTok.setClient(null); // undo client setting on error
 			if (message instanceof MqttPublish) {
-				this.clientState.undo((MqttPublish)message);
+				if (this.clientState != null)
+				   this.clientState.undo((MqttPublish)message);
 			}
 			throw e;
 		}
@@ -187,7 +189,8 @@ public class ClientComms {
 				log.fine(CLASS_NAME, methodName, "507", new Object[] {message.getKey()});
 				if(disconnectedMessageBuffer.isPersistBuffer()){
 					if (message instanceof MqttPublish) {
-						this.clientState.persistBufferedMessage(message);
+						if (this.clientState != null)
+							this.clientState.persistBufferedMessage(message);
 					}
 				}
 				disconnectedMessageBuffer.putMessage(message, token);
@@ -198,7 +201,8 @@ public class ClientComms {
 			//@TRACE 508=Offline Buffer available. Adding message to buffer. message={0}
 			log.fine(CLASS_NAME, methodName, "508", new Object[] {message.getKey()});
 			if(disconnectedMessageBuffer.isPersistBuffer()){
-				this.clientState.persistBufferedMessage(message);
+				if (this.clientState != null)
+					this.clientState.persistBufferedMessage(message);
 			}
 			disconnectedMessageBuffer.putMessage(message, token);
 		} else {
@@ -215,7 +219,10 @@ public class ClientComms {
 	 * @throws MqttException if an error occurs sending the message
 	 */
 	public boolean removeMessage(IMqttDeliveryToken token) throws MqttException {
-		return this.clientState.removeMessage(token);
+		if (this.clientState != null)
+			return this.clientState.removeMessage(token);
+		else
+			return false;
 	}
 
 	/**
@@ -249,7 +256,8 @@ public class ClientComms {
 				// Don't shut down an externally supplied executor service 
 				//shutdownExecutorService();
 				// ShutdownConnection has already cleaned most things
-				clientState.close();
+				if (this.clientState != null)
+					clientState.close();
 				clientState = null;
 				callback = null;
 				persistence = null;
@@ -291,9 +299,11 @@ public class ClientComms {
                         conOptions.getWillMessage(),
                         conOptions.getWillDestination());
 
-                this.clientState.setKeepAliveSecs(conOptions.getKeepAliveInterval());
-                this.clientState.setCleanSession(conOptions.isCleanSession());
-                this.clientState.setMaxInflight(conOptions.getMaxInflight());
+				if (this.clientState != null) {
+					this.clientState.setKeepAliveSecs(conOptions.getKeepAliveInterval());
+					this.clientState.setCleanSession(conOptions.isCleanSession());
+					this.clientState.setMaxInflight(conOptions.getMaxInflight());
+				}
 
 				tokenStore.open();
 				ConnectBG conbg = new ConnectBG(this, token, connect, executorService);
@@ -398,9 +408,11 @@ public class ClientComms {
 
 		try {
 			// Clean session handling and tidy up
-			clientState.disconnected(reason);
-			if (clientState.getCleanSession())
-				callback.removeMessageListeners();
+			if (this.clientState != null) {
+				clientState.disconnected(reason);
+				if (clientState.getCleanSession())
+					callback.removeMessageListeners();
+			}
 		}catch(Exception ex) {
 			// Ignore as we are shutting down
 		}
@@ -474,20 +486,22 @@ public class ClientComms {
 				}
 			}
 
-			Vector toksToNot = clientState.resolveOldTokens(reason);
-			Enumeration toksToNotE = toksToNot.elements();
-			while(toksToNotE.hasMoreElements()) {
-				MqttToken tok = (MqttToken)toksToNotE.nextElement();
+			if (this.clientState != null) {
+				Vector toksToNot = clientState.resolveOldTokens(reason);
+				Enumeration toksToNotE = toksToNot.elements();
+				while (toksToNotE.hasMoreElements()) {
+					MqttToken tok = (MqttToken) toksToNotE.nextElement();
 
-				if (tok.internalTok.getKey().equals(MqttDisconnect.KEY) ||
-						tok.internalTok.getKey().equals(MqttConnect.KEY)) {
-					// Its con or discon so remember and notify @ end of disc routine
-					tokToNotifyLater = tok;
-				} else {
-					// notify waiters and callbacks of outstanding tokens
-					// that a problem has occurred and disconnect is in
-					// progress
-					callback.asyncOperationComplete(tok);
+					if (tok.internalTok.getKey().equals(MqttDisconnect.KEY) ||
+							tok.internalTok.getKey().equals(MqttConnect.KEY)) {
+						// Its con or discon so remember and notify @ end of disc routine
+						tokToNotifyLater = tok;
+					} else {
+						// notify waiters and callbacks of outstanding tokens
+						// that a problem has occurred and disconnect is in
+						// progress
+						callback.asyncOperationComplete(tok);
+					}
 				}
 			}
 		}catch(Exception ex) {
@@ -643,11 +657,13 @@ public class ClientComms {
 	}
 	
 	protected void deliveryComplete(MqttPublish msg) throws MqttPersistenceException {
-		this.clientState.deliveryComplete(msg);
+		if (this.clientState != null)
+			this.clientState.deliveryComplete(msg);
 	}
 	
 	protected void deliveryComplete(int messageId) throws MqttPersistenceException {
-		this.clientState.deliveryComplete(messageId);
+		if (this.clientState != null)
+			this.clientState.deliveryComplete(messageId);
 	}
 
 	public IMqttAsyncClient getClient() {
@@ -655,7 +671,11 @@ public class ClientComms {
 	}
 
 	public long getKeepAlive() {
-		return this.clientState.getKeepAlive();
+
+		if (this.clientState != null)
+			return this.clientState.getKeepAlive();
+		else
+			return 0;
 	}
 
 	public ClientState getClientState() {

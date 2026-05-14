@@ -1,23 +1,17 @@
 package org.eclipse.paho.mqttv5.client.internal;
 
-/*******************************************************************************
- * Copyright (c) 2009, 2018 IBM Corp.
- *
- * All rights reserved. This program and the accompanying materials
- * are made available under the terms of the Eclipse Public License v2.0
- * and Eclipse Distribution License v1.0 which accompany this distribution.
- *
- * The Eclipse Public License is available at
- *    https://www.eclipse.org/legal/epl-2.0
- * and the Eclipse Distribution License is available at
- *   https://www.eclipse.org/org/documents/edl-v10.php
- *
- * Contributors:
- *    Dave Locke - initial API and implementation and/or initial documentation
- *    Ian Craggs - per subscription message handlers (bug 466579)
- *    Ian Craggs - ack control (bug 472172)
- *    James Sutton - checkForActivity Token (bug 473928)
- *    James Sutton - Automatic Reconnect & Offline Buffering.
+/*
+  Copyright (c) 2009, 2018 IBM Corp.
+
+  All rights reserved. This program and the accompanying materials
+  are made available under the terms of the Eclipse Public License v2.0
+  and Eclipse Distribution License v1.0 which accompany this distribution.
+
+  The Eclipse Public License is available at
+     https://www.eclipse.org/legal/epl-2.0
+  and the Eclipse Distribution License is available at
+    https://www.eclipse.org/org/documents/edl-v10.php
+
  */
 import java.util.Enumeration;
 import java.util.Properties;
@@ -56,7 +50,7 @@ public class ClientComms {
 	public static String VERSION = "${project.version}";
 	public static String BUILD_LEVEL = "L${build.level}";
 	private static final String CLASS_NAME = ClientComms.class.getName();
-	private Logger log = LoggerFactory.getLogger(LoggerFactory.MQTT_CLIENT_MSG_CAT, CLASS_NAME);
+	private final Logger log = LoggerFactory.getLogger(LoggerFactory.MQTT_CLIENT_MSG_CAT, CLASS_NAME);
 
 	private static final byte CONNECTED = 0;
 	private static final byte CONNECTING = 1;
@@ -64,7 +58,7 @@ public class ClientComms {
 	private static final byte DISCONNECTED = 3;
 	private static final byte CLOSED = 4;
 
-	private MqttClientInterface client;
+	private final MqttClientInterface client;
 	private int networkModuleIndex;
 	private NetworkModule[] networkModules;
 	private CommsReceiver receiver;
@@ -77,13 +71,13 @@ public class ClientComms {
 	private CommsTokenStore tokenStore;
 	private boolean stoppingComms = false;
 
-	private byte conState = DISCONNECTED;
+	private byte conState;
 	private final Object conLock = new Object(); // Used to synchronize connection state
 	private boolean closePending = false;
 	private boolean resting = false;
 	private DisconnectedMessageBuffer disconnectedMessageBuffer;
-	private ExecutorService executorService;
-	private MqttConnectionState mqttConnection;
+	private final ExecutorService executorService;
+	private final MqttConnectionState mqttConnection;
 
 	/**
 	 * Creates a new ClientComms object, using the specified module to handle the
@@ -97,15 +91,13 @@ public class ClientComms {
 	 *            the {@link TimerPingSender}
 	 * @param executorService
 	 *            the {@link ExecutorService}
-	 * @param mqttSession
-	 *            the {@link MqttSessionState}
 	 * @param mqttConnection
 	 *            the {@link MqttConnectionState}
 	 * @throws MqttException
 	 *             if an exception occurs whilst communicating with the server
 	 */
 	public ClientComms(MqttClientInterface client, MqttClientPersistence persistence, MqttPingSender pingSender,
-			ExecutorService executorService, MqttSessionState mqttSession, MqttConnectionState mqttConnection) throws MqttException {
+                       ExecutorService executorService, MqttConnectionState mqttConnection) throws MqttException {
 		this.conState = DISCONNECTED;
 		this.client = client;
 		this.persistence = persistence;
@@ -116,9 +108,11 @@ public class ClientComms {
 
 		this.tokenStore = new CommsTokenStore(getClient().getClientId());
 		this.callback = new CommsCallback(this);
-		this.clientState = new ClientState(persistence, tokenStore, this.callback, this, pingSender, this.mqttConnection);
+        if (this.mqttConnection != null) {
+            this.clientState = new ClientState(persistence, tokenStore, this.callback, this, pingSender, this.mqttConnection);
+        }
 
-		callback.setClientState(clientState);
+        callback.setClientState(clientState);
 		log.setResourceName(getClient().getClientId());
 	}
 
@@ -130,10 +124,7 @@ public class ClientComms {
 	 * Sends a message to the server. Does not check if connected this validation
 	 * must be done by invoking routines.
 	 *
-	 * @param message
-	 * @param token
-	 * @throws MqttException
-	 */
+     */
 	void internalSend(MqttWireMessage message, MqttToken token) throws MqttException {
 		final String methodName = "internalSend";
 		// @TRACE 200=internalSend key={0} message={1} token={2}
@@ -198,23 +189,23 @@ public class ClientComms {
 
 				if (message instanceof MqttPublish) {
 					// Override the QoS if the server has set a maximum
-					if (this.mqttConnection.getMaximumQoS() != null
-							&& ((MqttPublish) message).getMessage().getQos() > this.mqttConnection.getMaximumQoS()) {
-						MqttMessage mqttMessage = ((MqttPublish) message).getMessage();
-						mqttMessage.setQos(this.mqttConnection.getMaximumQoS());
-						((MqttPublish) message).setMessage(mqttMessage);
-					}
+                    if (this.mqttConnection != null && this.mqttConnection.getMaximumQoS() != null
+                            && ((MqttPublish) message).getMessage().getQos() > this.mqttConnection.getMaximumQoS()) {
+                        MqttMessage mqttMessage = ((MqttPublish) message).getMessage();
+                        mqttMessage.setQos(this.mqttConnection.getMaximumQoS());
+                        ((MqttPublish) message).setMessage(mqttMessage);
+                    }
 
-					// Override the Retain flag if the server has disabled it
-					if (this.mqttConnection.isRetainAvailable() != null
-							&& ((MqttPublish) message).getMessage().isRetained()
-							&& (this.mqttConnection.isRetainAvailable() == false)) {
-						MqttMessage mqttMessage = ((MqttPublish) message).getMessage();
-						mqttMessage.setRetained(false);
-						((MqttPublish) message).setMessage(mqttMessage);
-					}
+                    // Override the Retain flag if the server has disabled it
+                    if (this.mqttConnection != null && this.mqttConnection.isRetainAvailable() != null
+                            && ((MqttPublish) message).getMessage().isRetained()
+                            && (this.mqttConnection.isRetainAvailable() == false)) {
+                        MqttMessage mqttMessage = ((MqttPublish) message).getMessage();
+                        mqttMessage.setRetained(false);
+                        ((MqttPublish) message).setMessage(mqttMessage);
+                    }
 
-				}
+                }
 				this.internalSend(message, token);
 			}
 		} else if (disconnectedMessageBuffer != null && isResting()) {
@@ -234,7 +225,7 @@ public class ClientComms {
 
 	/**
 	 * Close and tidy up.
-	 *
+	 * <p>
 	 * Call each main class and let it tidy up e.g. releasing the token store which
 	 * normally survives a disconnect.
 	 *
@@ -326,15 +317,17 @@ public class ClientComms {
 				 * conOptions.getUserName(), conOptions.getPassword(),
 				 * conOptions.getWillMessage(), conOptions.getWillDestination()
 				 */
-				this.mqttConnection.setKeepAliveSeconds(conOptions.getKeepAliveInterval());
-				this.clientState.setCleanStart(conOptions.isCleanStart());
+                if (this.mqttConnection != null) {
+                    this.mqttConnection.setKeepAliveSeconds(conOptions.getKeepAliveInterval());
+                }
+                this.clientState.setCleanStart(conOptions.isCleanStart());
 
 				tokenStore.open();
-				ConnectBG conbg = new ConnectBG(this, token, connect, executorService);
+				ConnectBG conbg = new ConnectBG(this, token, connect );
 				conbg.start();
 			} else {
 				// @TRACE 207=connect failed: not disconnected {0}
-				log.fine(CLASS_NAME, methodName, "207", new Object[] { Byte.valueOf(conState) });
+				log.fine(CLASS_NAME, methodName, "207", new Object[] {conState});
 				if (isClosed() || closePending) {
 					throw new MqttException(MqttClientException.REASON_CODE_CLIENT_CLOSED);
 				} else if (isConnecting()) {
@@ -363,7 +356,7 @@ public class ClientComms {
 		}
 
 		// @TRACE 204=connect failed: rc={0}
-		log.fine(CLASS_NAME, methodName, "204", new Object[] { Integer.valueOf(rc) });
+		log.fine(CLASS_NAME, methodName, "204", new Object[] {rc});
 		throw mex;
 	}
 
@@ -386,7 +379,7 @@ public class ClientComms {
 		final String methodName = "shutdownConnection";
 
 		boolean wasConnected;
-		MqttToken endToken = null; // Token to notify after disconnect completes
+		MqttToken endToken; // Token to notify after disconnect completes
 
 		// This method could concurrently be invoked from many places only allow it
 		// to run once.
@@ -522,7 +515,7 @@ public class ClientComms {
 			Vector<MqttToken> toksToNot = clientState.resolveOldTokens(reason);
 			Enumeration<MqttToken> toksToNotE = toksToNot.elements();
 			while (toksToNotE.hasMoreElements()) {
-				MqttToken tok = (MqttToken) toksToNotE.nextElement();
+				MqttToken tok = toksToNotE.nextElement();
 
 				if (tok.internalTok.getKey().equals(MqttDisconnect.KEY)
 						|| tok.internalTok.getKey().equals(MqttConnect.KEY)) {
@@ -566,7 +559,7 @@ public class ClientComms {
 			// @TRACE 218=state=DISCONNECTING
 			log.fine(CLASS_NAME, methodName, "218");
 			conState = DISCONNECTING;
-			DisconnectBG discbg = new DisconnectBG(disconnect, quiesceTimeout, token, executorService);
+			DisconnectBG discbg = new DisconnectBG(disconnect, quiesceTimeout, token );
 			discbg.start();
 		}
 	}
@@ -713,8 +706,11 @@ public class ClientComms {
 	}
 
 	public long getKeepAlive() {
-		return this.mqttConnection.getKeepAlive();
-	}
+        if (this.mqttConnection != null) {
+            return this.mqttConnection.getKeepAlive();
+        }
+		return 0;
+    }
 
 	public MqttState getClientState() {
 		return clientState;
@@ -726,10 +722,10 @@ public class ClientComms {
 
 	public Properties getDebug() {
 		Properties props = new Properties();
-		props.put("conState", Integer.valueOf(conState));
+		props.put("conState", (int) conState);
 		props.put("serverURI", getClient().getServerURI());
 		props.put("callback", callback);
-		props.put("stoppingComms", Boolean.valueOf(stoppingComms));
+		props.put("stoppingComms", stoppingComms);
 		return props;
 	}
 
@@ -737,12 +733,12 @@ public class ClientComms {
 	// For instance
 	// the socket could take time to create.
 	private class ConnectBG implements Runnable {
-		ClientComms clientComms = null;
+		ClientComms clientComms;
 		MqttToken conToken;
 		MqttConnect conPacket;
-		private String threadName;
+		private final String threadName;
 
-		ConnectBG(ClientComms cc, MqttToken cToken, MqttConnect cPacket, ExecutorService executorService) {
+		ConnectBG(ClientComms cc, MqttToken cToken, MqttConnect cPacket) {
 			clientComms = cc;
 			conToken = cToken;
 			conPacket = cPacket;
@@ -812,7 +808,7 @@ public class ClientComms {
 		MqttToken token;
 		private String threadName;
 
-		DisconnectBG(MqttDisconnect disconnect, long quiesceTimeout, MqttToken token, ExecutorService executorService) {
+		DisconnectBG(MqttDisconnect disconnect, long quiesceTimeout, MqttToken token) {
 			this.disconnect = disconnect;
 			this.quiesceTimeout = quiesceTimeout;
 			this.token = token;
@@ -842,7 +838,7 @@ public class ClientComms {
 					token.internalTok.waitUntilSent();
 				}
 			}
-			catch (MqttException ex) {
+			catch (MqttException ignored) {
 			}
 			finally {
 				token.internalTok.markComplete(null, null);
@@ -873,8 +869,6 @@ public class ClientComms {
 		MqttToken token = null;
 		try {
 			token = clientState.checkForActivity(pingCallback);
-		} catch (MqttException e) {
-			handleRunException(e);
 		} catch (Exception e) {
 			handleRunException(e);
 		}
