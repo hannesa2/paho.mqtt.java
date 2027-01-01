@@ -17,6 +17,7 @@
 package org.eclipse.paho.mqttv5.client.test.lifecycle;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -26,14 +27,17 @@ import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -41,7 +45,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import javax.net.SocketFactory;
+
 import org.eclipse.paho.mqttv5.client.IMqttToken;
+import org.eclipse.paho.mqttv5.client.MqttActionListener;
 import org.eclipse.paho.mqttv5.client.MqttAsyncClient;
 import org.eclipse.paho.mqttv5.client.MqttCallback;
 import org.eclipse.paho.mqttv5.client.MqttConnectionOptions;
@@ -63,7 +70,8 @@ import org.junit.runners.Parameterized.Parameters;
  * A failed connect must not leave its connection task or any worker running,
  * a client on a shared bounded executor must still connect after failed
  * attempts, and automatic reconnect must keep trying after reconnect attempts
- * that the peer drops. Each test runs with a shared executor passed to the
+ * that the peer drops. A callback that is still busy when the client connects
+ * again must not disturb the new connection. Each test runs with a shared executor passed to the
  * client and with the client's own threads.
  * <p>
  * The leaked-worker and reconnect checks also cover races that depend on
@@ -199,7 +207,155 @@ public class ConnectionLifecycleTest {
 				+ peer.accepted.get() + " connections; " + poolState(), events.reconnects.get() > 0);
 	}
 
+	/**
+	 * The client connects again while its callback thread is still busy with a
+	 * message of the lost connection, and has a completion to deliver after it:
+	 * the reconnect must complete.
+	 */
+	@Test
+	public void completionDeliveredDuringReconnectDoesNotStopIt() throws Exception {
+		peer = new ScriptedPeer();
+		peer.script.add(Behaviour.PUBLISH_THEN_DROP);
+		BusyCallback callback = new BusyCallback();
+		MqttAsyncClient client = connectAndAwaitMessage(callback);
+		client.publish("topic", new byte[1], 1, false).waitForCompletion(CONNECT_DEADLINE);
+		loseConnection(callback);
+
+		IMqttToken connect = client.connect(options(false));
+		Thread.sleep(500); // the connection task now waits for the callback thread
+		callback.release.countDown();
+		assertConnected(client, connect);
+	}
+
+	/**
+	 * As before, but the busy callback thread acknowledges its QoS 1 message
+	 * when it ends. That belongs to the lost connection and must not be sent on,
+	 * or stop, the new one.
+	 */
+	@Test
+	public void acknowledgementDuringReconnectDoesNotStopIt() throws Exception {
+		peer = new ScriptedPeer();
+		peer.qos = 1;
+		peer.script.add(Behaviour.PUBLISH_THEN_DROP);
+		BusyCallback callback = new BusyCallback();
+		MqttAsyncClient client = connectAndAwaitMessage(callback);
+		loseConnection(callback);
+
+		IMqttToken connect = client.connect(options(false));
+		Thread.sleep(500);
+		callback.release.countDown();
+		assertConnected(client, connect);
+		assertFalse("the acknowledgement was sent on the new connection: " + peer.packets,
+				peer.packets.contains("2:PUBACK"));
+	}
+
+	/**
+	 * The application acknowledges a message itself after the connection was
+	 * lost: the next connect must complete.
+	 */
+	@Test
+	public void manualAcknowledgementAfterLossDoesNotStopReconnect() throws Exception {
+		peer = new ScriptedPeer();
+		peer.qos = 1;
+		peer.script.add(Behaviour.PUBLISH_THEN_DROP);
+		BusyCallback callback = new BusyCallback();
+		callback.release.countDown();
+		MqttAsyncClient client = newClient("lifecycle-manual-" + suffix());
+		client.setManualAcks(true);
+		client.setCallback(callback);
+		client.connect(options(false)).waitForCompletion(CONNECT_DEADLINE);
+		assertTrue("no message arrived", callback.arrived.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+		loseConnection(callback);
+
+		client.messageArrivedComplete(1, 1);
+		assertConnected(client, client.connect(options(false)));
+	}
+
+	/**
+	 * The connection task waits for a busy callback thread when its attempt is
+	 * ended by a disconnect and the client connects again: it must not send its
+	 * CONNECT on the new connection, and must be reported once, as failed.
+	 */
+	@Test
+	public void endedAttemptDoesNotSendConnectOnNewConnection() throws Exception {
+		peer = new ScriptedPeer();
+		peer.script.add(Behaviour.PUBLISH_THEN_DROP);
+		BusyCallback callback = new BusyCallback();
+		MqttAsyncClient client = connectAndAwaitMessage(callback);
+		loseConnection(callback);
+
+		Result ended = new Result();
+		client.connect(options(false), null, ended);
+		Thread.sleep(500); // the connection task now waits for the callback thread
+		client.disconnectForcibly(1, 1, true);
+		assertTrue("the ended connect was not reported", ended.reported.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+		IMqttToken connect = client.connect(options(false));
+		Thread.sleep(500);
+		callback.release.countDown();
+
+		assertConnected(client, connect);
+		assertEquals("successes reported for the ended connect", 0, ended.successes.get());
+		assertEquals("failures reported for the ended connect", 1, ended.failures.get());
+	}
+
+	/**
+	 * The socket of a connect opens only after the client was disconnected: it
+	 * must be closed, and no worker may be left on it.
+	 */
+	@Test
+	public void connectionOpenedAfterDisconnectIsClosed() throws Exception {
+		peer = new ScriptedPeer();
+		String clientId = "lifecycle-late-" + suffix();
+		MqttAsyncClient client = newClient(clientId);
+		LateSocketFactory sockets = new LateSocketFactory();
+		MqttConnectionOptions options = options(false);
+		options.setSocketFactory(sockets);
+		Result ended = new Result();
+		client.connect(options, null, ended);
+		assertTrue("the socket was not opened", sockets.connecting.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+		client.disconnectForcibly(1, 1, true);
+		assertTrue("the ended connect was not reported", ended.reported.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+
+		sockets.release.countDown();
+		Thread.sleep(300);
+		assertNoLeftovers(clientId, "socket opened after the disconnect");
+		assertFalse("the client is connected", client.isConnected());
+		assertFalse("the ended connect sent its CONNECT: " + peer.packets, peer.packets.contains("1:CONNECT"));
+	}
+
 	// ----------------------------------------------------------------------------------------
+
+	private MqttAsyncClient connectAndAwaitMessage(BusyCallback callback) throws Exception {
+		MqttAsyncClient client = newClient("lifecycle-busy-" + suffix());
+		client.setCallback(callback);
+		client.connect(options(false)).waitForCompletion(CONNECT_DEADLINE);
+		assertTrue("no message arrived", callback.arrived.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+		return client;
+	}
+
+	private void loseConnection(BusyCallback callback) throws InterruptedException {
+		peer.drop.countDown();
+		assertTrue("the lost connection was not reported",
+				callback.lost.await(CONNECT_DEADLINE, TimeUnit.MILLISECONDS));
+	}
+
+	/**
+	 * The connect completes, the connection works in both directions, and no
+	 * connection received more than one CONNECT.
+	 */
+	private void assertConnected(MqttAsyncClient client, IMqttToken connect) throws Exception {
+		try {
+			connect.waitForCompletion(CONNECT_DEADLINE);
+			client.publish("topic", new byte[1], 1, false).waitForCompletion(CONNECT_DEADLINE);
+		} catch (MqttException e) {
+			throw new AssertionError(variant + ": the client did not connect again; packets " + peer.packets, e);
+		}
+		for (int n = 1; n <= peer.accepted.get(); n++) {
+			assertTrue("connection " + n + " received more than one CONNECT: " + peer.packets,
+					Collections.frequency(peer.packets, n + ":CONNECT") <= 1);
+		}
+		assertTrue("the client is not connected", client.isConnected());
+	}
 
 	private MqttAsyncClient newClient(String clientId) throws MqttException {
 		if (sharedExecutor && executor == null) {
@@ -305,13 +461,113 @@ public class ConnectionLifecycleTest {
 		}
 	}
 
+	/** Callback that stays in messageArrived() until it is released, also if its thread is interrupted. */
+	private static final class BusyCallback implements MqttCallback {
+		final CountDownLatch arrived = new CountDownLatch(1);
+		final CountDownLatch release = new CountDownLatch(1);
+		final CountDownLatch lost = new CountDownLatch(1);
+
+		public void messageArrived(String topic, MqttMessage message) {
+			arrived.countDown();
+			awaitUninterruptibly(release);
+		}
+
+		public void disconnected(MqttDisconnectResponse response) {
+			lost.countDown();
+		}
+
+		public void connectComplete(boolean reconnect, String serverURI) {
+		}
+
+		public void mqttErrorOccurred(MqttException exception) {
+		}
+
+		public void deliveryComplete(IMqttToken token) {
+		}
+
+		public void authPacketArrived(int reasonCode, MqttProperties properties) {
+		}
+	}
+
+	private static final class Result implements MqttActionListener {
+		final AtomicInteger successes = new AtomicInteger();
+		final AtomicInteger failures = new AtomicInteger();
+		final CountDownLatch reported = new CountDownLatch(1);
+
+		public void onSuccess(IMqttToken token) {
+			successes.incrementAndGet();
+			reported.countDown();
+		}
+
+		public void onFailure(IMqttToken token, Throwable exception) {
+			failures.incrementAndGet();
+			reported.countDown();
+		}
+	}
+
+	/** Creates sockets that connect only when released. */
+	private static final class LateSocketFactory extends SocketFactory {
+		final CountDownLatch connecting = new CountDownLatch(1);
+		final CountDownLatch release = new CountDownLatch(1);
+
+		@Override
+		public Socket createSocket() {
+			return new Socket() {
+				@Override
+				public void connect(SocketAddress endpoint, int timeout) throws IOException {
+					connecting.countDown();
+					awaitUninterruptibly(release);
+					super.connect(endpoint, timeout);
+				}
+			};
+		}
+
+		@Override
+		public Socket createSocket(String host, int port) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public Socket createSocket(String host, int port, InetAddress localHost, int localPort) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public Socket createSocket(InetAddress host, int port) {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) {
+			throw new UnsupportedOperationException();
+		}
+	}
+
+	private static void awaitUninterruptibly(CountDownLatch latch) {
+		long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+		boolean interrupted = false;
+		while (System.nanoTime() < end) {
+			try {
+				latch.await(60, TimeUnit.SECONDS);
+				break;
+			} catch (InterruptedException e) {
+				interrupted = true;
+			}
+		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
 	private enum Behaviour {
 		/** Close the connection at once. */
 		DROP,
 		/** Accept CONNECT with a CONNACK and keep the connection until the client closes it. */
 		HOLD,
 		/** Accept CONNECT with a CONNACK, then close the connection after 300 ms. */
-		HEALTHY_THEN_DROP
+		HEALTHY_THEN_DROP,
+		/** Accept CONNECT with a CONNACK, send a PUBLISH, and close the connection when told to. */
+		PUBLISH_THEN_DROP
 	}
 
 	/**
@@ -323,6 +579,11 @@ public class ConnectionLifecycleTest {
 		final Queue<Behaviour> script = new ConcurrentLinkedQueue<Behaviour>();
 		final AtomicInteger accepted = new AtomicInteger();
 		final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+		/** The CONNECT, PUBLISH and PUBACK packets received, as connection number and type. */
+		final Queue<String> packets = new ConcurrentLinkedQueue<String>();
+		/** Ends the connections that are served with PUBLISH_THEN_DROP. */
+		final CountDownLatch drop = new CountDownLatch(1);
+		volatile int qos;
 		volatile boolean closed;
 
 		ScriptedPeer() throws IOException {
@@ -342,12 +603,12 @@ public class ConnectionLifecycleTest {
 			while (!closed) {
 				try {
 					final Socket socket = server.accept();
-					accepted.incrementAndGet();
+					final int number = accepted.incrementAndGet();
 					Behaviour next = script.poll();
 					final Behaviour behaviour = next == null ? Behaviour.HOLD : next;
 					daemon("lifecycle-peer-connection", new Runnable() {
 						public void run() {
-							serve(socket, behaviour);
+							serve(socket, number, behaviour);
 						}
 					});
 				} catch (IOException e) {
@@ -358,30 +619,26 @@ public class ConnectionLifecycleTest {
 			}
 		}
 
-		void serve(Socket socket, Behaviour behaviour) {
+		void serve(Socket socket, int number, Behaviour behaviour) {
 			try {
 				if (behaviour == Behaviour.DROP) {
 					return;
 				}
 				socket.setSoTimeout(1000);
 				readConnect(socket.getInputStream());
+				packets.add(number + ":CONNECT");
 				socket.getOutputStream().write(CONNACK);
 				socket.getOutputStream().flush();
 				if (behaviour == Behaviour.HEALTHY_THEN_DROP) {
 					Thread.sleep(300);
 					return;
 				}
-				InputStream in = socket.getInputStream();
-				long end = System.currentTimeMillis() + 60000;
-				while (!closed && System.currentTimeMillis() < end) {
-					try {
-						if (in.read() < 0) {
-							return;
-						}
-					} catch (SocketTimeoutException ignored) {
-						// keep holding the connection
-					}
+				if (behaviour == Behaviour.PUBLISH_THEN_DROP) {
+					socket.getOutputStream().write(qos == 0 ? new byte[] { 0x30, 5, 0, 1, 't', 0, 'x' }
+							: new byte[] { 0x32, 7, 0, 1, 't', 0, 1, 0, 'x' });
+					socket.getOutputStream().flush();
 				}
+				hold(socket, number, behaviour == Behaviour.PUBLISH_THEN_DROP);
 			} catch (IOException e) {
 				// the client closed or reset the connection
 			} catch (InterruptedException e) {
@@ -395,11 +652,47 @@ public class ConnectionLifecycleTest {
 			}
 		}
 
+		/** Reads packets, and acknowledges a QoS 1 PUBLISH, until the connection ends or is to be dropped. */
+		private void hold(Socket socket, int number, boolean untilDrop) throws IOException {
+			InputStream in = socket.getInputStream();
+			long end = System.currentTimeMillis() + 60000;
+			while (!closed && System.currentTimeMillis() < end && !(untilDrop && drop.getCount() == 0)) {
+				int header;
+				socket.setSoTimeout(50);
+				try {
+					header = in.read();
+				} catch (SocketTimeoutException ignored) {
+					continue; // keep holding the connection
+				}
+				if (header < 0) {
+					return;
+				}
+				socket.setSoTimeout(1000);
+				byte[] body = readBody(in);
+				if (header >> 4 == 1) {
+					packets.add(number + ":CONNECT");
+				} else if (header >> 4 == 4) {
+					packets.add(number + ":PUBACK");
+				} else if (header >> 4 == 3) {
+					packets.add(number + ":PUBLISH");
+					if ((header & 6) == 2) {
+						int id = 2 + ((body[0] & 255) << 8 | body[1] & 255);
+						socket.getOutputStream().write(new byte[] { 0x40, 2, body[id], body[id + 1] });
+						socket.getOutputStream().flush();
+					}
+				}
+			}
+		}
+
 		static void readConnect(InputStream in) throws IOException {
 			int header = in.read();
 			if (header < 0 || header >> 4 != 1) {
 				throw new IOException("expected CONNECT, got header " + header);
 			}
+			readBody(in);
+		}
+
+		private static byte[] readBody(InputStream in) throws IOException {
 			int length = 0;
 			int multiplier = 1;
 			int b;
@@ -416,10 +709,11 @@ public class ConnectionLifecycleTest {
 			while (offset < length) {
 				int read = in.read(body, offset, length - offset);
 				if (read < 0) {
-					throw new EOFException("truncated CONNECT");
+					throw new EOFException("truncated packet");
 				}
 				offset += read;
 			}
+			return body;
 		}
 
 		void close() {
