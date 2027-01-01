@@ -141,14 +141,7 @@ public class CommsCallback implements Runnable {
 		final String methodName = "start";
 		long deadline = startTimeout > 0 ? System.nanoTime() + startTimeout * 1000000L : 0;
 		synchronized (lifecycle) {
-			// A callback thread that was asked to stop may still be finishing
-			while (current_state != State.STOPPED && target_state != State.RUNNING) {
-				if (current_state == State.STARTING && callbackFuture != null && callbackFuture.isDone()) {
-					current_state = State.STOPPED;
-					break;
-				}
-				awaitLifecycle(deadline, methodName);
-			}
+			awaitEarlierThread(deadline, methodName);
 			if (current_state == State.STOPPED) {
 				// Preparatory work before starting the background thread.
 				// For safety ensure any old messages are cleared. Completions are kept:
@@ -190,6 +183,33 @@ public class CommsCallback implements Runnable {
 				log.fine(CLASS_NAME, methodName, "702");
 				throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST);
 			}
+		}
+	}
+
+	/**
+	 * Waits until a callback thread that was asked to stop has ended, for at most
+	 * the connection timeout of the client's connection options (no limit if it is
+	 * 0). Returns at once if there is none.
+	 *
+	 * @throws MqttException
+	 *             if the timeout expired or the calling thread was interrupted, as for
+	 *             {@link #start(String, ExecutorService, long)}
+	 */
+	void awaitEarlierThread() throws MqttException {
+		long timeout = clientComms.getWorkerStartTimeout();
+		synchronized (lifecycle) {
+			awaitEarlierThread(timeout > 0 ? System.nanoTime() + timeout * 1000000L : 0, "awaitEarlierThread");
+		}
+	}
+
+	/** Called holding the lifecycle lock. */
+	private void awaitEarlierThread(long deadline, String methodName) throws MqttException {
+		while (current_state != State.STOPPED && target_state != State.RUNNING) {
+			if (current_state == State.STARTING && callbackFuture != null && callbackFuture.isDone()) {
+				current_state = State.STOPPED;
+				break;
+			}
+			awaitLifecycle(deadline, methodName);
 		}
 	}
 

@@ -771,35 +771,69 @@ public class ClientComms {
 			Thread.currentThread().setName(threadName);
 			final String methodName = "connectBG:run";
 			MqttException mqttEx = null;
+			NetworkModule networkModule = null;
+			CommsReceiver conReceiver = null;
+			CommsSender conSender = null;
+			CommsCallback conCallback = null;
 			// @TRACE 220=>
 			log.fine(CLASS_NAME, methodName, "220");
 
 			try {
-				// Reset an exception on existing delivery tokens.
-				// This will have been set if disconnect occurred before delivery was
-				// fully processed.
-				MqttToken[] toks = tokenStore.getOutstandingDelTokens();
-				for (MqttToken tok : toks) {
-					tok.internalTok.setException(null);
+				// This attempt can be shut down at any time while this task runs, for example
+				// by a disconnect, or by the receiver when the peer closes the connection, and
+				// a newer attempt can start. Each step that changes what the attempts share is
+				// therefore done under conLock, together with the check that this attempt is
+				// still the current one. conLock is not held while waiting for a worker.
+				synchronized (conLock) {
+					if (isConnectAttemptEnded(attempt)) {
+						throw new MqttException(MqttClientException.REASON_CODE_CONNECTION_LOST);
+					}
+					conCallback = callback;
+					// Reset an exception on existing delivery tokens.
+					// This will have been set if disconnect occurred before delivery was
+					// fully processed.
+					MqttToken[] toks = tokenStore.getOutstandingDelTokens();
+					for (MqttToken tok : toks) {
+						tok.internalTok.setException(null);
+					}
+
+					// Save the connect token in tokenStore as failure can occur before send
+					tokenStore.saveToken(conToken, conPacket);
 				}
 
-				// Save the connect token in tokenStore as failure can occur before send
-				tokenStore.saveToken(conToken, conPacket);
+				// The callback thread of an earlier connection may still be delivering. Wait
+				// for it before anything of this connection is started: what it does as it ends
+				// could stop the new sender, and the CONNECT would never be sent.
+				conCallback.awaitEarlierThread();
 
 				// Connect to the server at the network level e.g. TCP socket and then
-				// start the background processing threads before sending the connect
-				// packet.
-				NetworkModule networkModule = networkModules[networkModuleIndex];
+				// start the background processing threads.
+				synchronized (conLock) {
+					checkConnectAttempt(attempt);
+					networkModule = networkModules[networkModuleIndex];
+				}
 				networkModule.start();
-				receiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
-				receiver.start("MQTT Rec: " + getClient().getClientId(), executorService);
+				CommsReceiver newReceiver = new CommsReceiver(clientComms, clientState, tokenStore, networkModule.getInputStream());
+				synchronized (conLock) {
+					checkConnectAttempt(attempt);
+					conReceiver = newReceiver;
+					receiver = newReceiver;
+				}
+				conReceiver.start("MQTT Rec: " + getClient().getClientId(), executorService);
 				// The receiver shuts the connection down itself if the peer closes it, possibly
 				// before the receiver was seen running; then this attempt is over.
 				checkConnectAttempt(attempt);
-				sender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
-				sender.start("MQTT Snd: " + getClient().getClientId(), executorService);
-				callback.start("MQTT Call: " + getClient().getClientId(), executorService);
-				internalSend(conPacket, conToken);
+				conCallback.start("MQTT Call: " + getClient().getClientId(), executorService);
+				CommsSender newSender = new CommsSender(clientComms, clientState, tokenStore, networkModule.getOutputStream());
+				synchronized (conLock) {
+					checkConnectAttempt(attempt);
+					conSender = newSender;
+					sender = newSender;
+					// The sender ends if it finds no CONNECT while the client is not connected,
+					// so the CONNECT is queued before the sender starts.
+					internalSend(conPacket, conToken);
+				}
+				conSender.start("MQTT Snd: " + getClient().getClientId(), executorService);
 			} catch (MqttException ex) {
 				// @TRACE 212=connect failed: unexpected exception
 				log.fine(CLASS_NAME, methodName, "212", null, ex);
@@ -813,14 +847,13 @@ public class ClientComms {
 			if (mqttEx != null && isCurrentConnectAttempt(attempt)) {
 				shutdownConnection(conToken, mqttEx, null);
 			} else if (isConnectAttemptEnded(attempt)) {
-				// This attempt has been shut down while this task was starting it, for
-				// example by the receiver when the peer closed the connection; that shutdown
-				// has notified the connect token, so it is not shut down again. It may have
-				// run before this task started the sender or the callback: stop the workers
-				// again, so that none started after the shutdown is left running.
+				// This attempt has been shut down while this task was starting it; that shutdown
+				// has notified the connect token, so it is not shut down again. It may have run
+				// before this task started the network module or a worker: stop them again, so
+				// that none started after the shutdown is left running.
 				// @TRACE 225=connect attempt already shut down: {0}
 				log.fine(CLASS_NAME, methodName, "225", new Object[] { mqttEx });
-				stopWorkersOfEndedAttempt(attempt);
+				stopEndedAttempt(attempt, networkModule, conReceiver, conSender, conCallback);
 			}
 		}
 	}
@@ -837,11 +870,12 @@ public class ClientComms {
 
 	/**
 	 * Whether a connect attempt has been shut down or is being shut down, or a
-	 * newer attempt has started.
+	 * newer attempt has started. A disconnect that has not reached its shutdown does
+	 * not count: it still needs the workers, and its shutdown stops them.
 	 */
 	private boolean isConnectAttemptEnded(long attempt) {
 		synchronized (conLock) {
-			return attempt != connectAttempt || stoppingComms || isDisconnecting() || isDisconnected() || isClosed();
+			return attempt != connectAttempt || stoppingComms || isDisconnected() || isClosed();
 		}
 	}
 
@@ -852,28 +886,33 @@ public class ClientComms {
 	}
 
 	/**
-	 * Stops the workers of a connect attempt that has ended, without notifying
-	 * any token, unless a newer attempt has started or the client is connected
-	 * or connecting again (the workers are then that attempt's). A shutdown that
-	 * is still in progress may stop them as well; stopping twice is harmless.
-	 * The callback is stopped holding conLock, so that no newer attempt can
-	 * start it in between; its queued completions are still delivered.
+	 * Stops what the task of a connect attempt that has ended has started, without
+	 * notifying any token. A shutdown that is still in progress may stop the same
+	 * things; stopping twice is harmless. A newer attempt has its own network module,
+	 * receiver and sender, but uses the same callback, which is therefore stopped
+	 * only if there is no newer attempt. That is done holding conLock, so that no
+	 * newer attempt can start it in between; its queued completions are still
+	 * delivered.
 	 */
-	private void stopWorkersOfEndedAttempt(long attempt) {
-		CommsReceiver endedReceiver;
-		CommsSender endedSender;
+	private void stopEndedAttempt(long attempt, NetworkModule endedModule, CommsReceiver endedReceiver,
+			CommsSender endedSender, CommsCallback endedCallback) {
 		synchronized (conLock) {
-			if (attempt != connectAttempt || isConnected() || isConnecting()) {
-				return;
-			}
-			endedReceiver = receiver;
-			endedSender = sender;
-			if (callback != null) {
-				callback.stop();
+			if (attempt == connectAttempt && endedCallback != null) {
+				endedCallback.stop();
 			}
 		}
 		if (endedReceiver != null) {
-			endedReceiver.stop();
+			endedReceiver.requestStop();
+		}
+		if (endedModule != null) {
+			try {
+				endedModule.stop(); // ends a read of the receiver
+			} catch (Exception ex) {
+				// Ignore as the attempt has ended
+			}
+		}
+		if (endedReceiver != null) {
+			endedReceiver.awaitStop(CommsReceiver.STOP_TIMEOUT);
 		}
 		if (endedSender != null) {
 			endedSender.stop();
