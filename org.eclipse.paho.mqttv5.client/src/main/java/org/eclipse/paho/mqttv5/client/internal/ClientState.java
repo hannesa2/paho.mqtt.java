@@ -588,7 +588,18 @@ public class ClientState implements MqttState {
 				}
 
 				synchronized (queueLock) {
-					if (!(message instanceof MqttAck)) {
+					if (message instanceof MqttAck) {
+						if (!connected) {
+							// An acknowledgement of a message from a connection that has ended, for
+							// example by a callback that was still busy with it. It must not be sent on
+							// another connection, and the sender of the next one would end if it found
+							// it while not connected. The server sends the message again if needed.
+							// @TRACE 669=not connected, acknowledgement not sent. key={0} message={1}
+							log.fine(CLASS_NAME, methodName, "669",
+									new Object[] { Integer.valueOf(message.getMessageId()), message });
+							return;
+						}
+					} else {
 						tokenStore.saveToken(token, message);
 					}
 					pendingFlows.addElement(message);
@@ -1410,7 +1421,10 @@ public class ClientState implements MqttState {
 		// @TRACE 633=disconnected
 		log.fine(CLASS_NAME, methodName, "633", new Object[] { reason });
 
-		this.connected = false;
+		synchronized (queueLock) {
+			// From here on send() queues no acknowledgement; those queued before are cleared below
+			this.connected = false;
+		}
 
 		try {
 			if (cleanStart) {
