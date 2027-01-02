@@ -184,8 +184,8 @@ public interface IMqttAsyncClient {
 	/**
 	 * Disconnects from the server.
 	 * <p>
-	 * The client will wait for {@link MqttCallback} methods to complete. It will
-	 * then wait for up to the quiesce timeout to allow for work which has already
+	 * The client will wait for up to the quiesce timeout for {@link MqttCallback}
+	 * methods that are running to complete, and to allow for work which has already
 	 * been initiated to complete. For instance when a QoS 2 message has started
 	 * flowing to the server but the QoS 2 flow has not completed.It prevents new
 	 * messages being accepted and does not send any messages that have been

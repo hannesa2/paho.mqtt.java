@@ -73,6 +73,7 @@ public class CommsCallback implements Runnable {
 	private Thread callbackThread;
 	private String threadName;
 	private Future<?> callbackFuture;
+	private volatile boolean delivering = false; // the callback thread is delivering something
 	
 	private final Object workAvailable = new Object();
 	private final Object spaceAvailable = new Object();
@@ -338,6 +339,9 @@ public class CommsCallback implements Runnable {
 				}
 
 				if (isRunning()) {
+					// Set before anything is taken from a queue, see isQuiesced()
+					delivering = true;
+
 					// Check for deliveryComplete callbacks...
 					MqttToken token = null;
 					synchronized (workAvailable) {
@@ -367,10 +371,6 @@ public class CommsCallback implements Runnable {
 					}
 				}
 
-				if (isQuiescing()) {
-					clientState.checkQuiesceLock();
-				}
-
 			} catch (Throwable ex) {
 				// Users code could throw an Error or Exception e.g. in the case
 				// of class NoClassDefFoundError
@@ -383,6 +383,10 @@ public class CommsCallback implements Runnable {
 					clientComms.shutdownConnection(null, new MqttException(ex), null);
 				}
 			} finally {
+				delivering = false;
+				if (isQuiescing()) {
+					clientState.checkQuiesceLock();
+				}
 
 			    synchronized (spaceAvailable) {
                     // Notify the spaceAvailable lock, to say that there's now
@@ -615,13 +619,17 @@ public class CommsCallback implements Runnable {
 	/**
 	 * Let the call back thread quiesce. Prevent new inbound messages being added to
 	 * the process queue and let existing work quiesce. (until the thread is told to
-	 * shutdown).
+	 * shutdown). If this is called on the callback thread, the delivery that calls
+	 * it is not waited for.
 	 */
 	public void quiesce() {
 		final String methodName = "quiesce";
 		synchronized (lifecycle) {
 			if (current_state == State.RUNNING)
 			current_state = State.QUIESCING;
+			if (callbackThread == Thread.currentThread()) {
+				delivering = false;
+			}
 		}
 		synchronized (spaceAvailable) {
 			// @TRACE 711=quiesce notify spaceAvailable
@@ -637,8 +645,15 @@ public class CommsCallback implements Runnable {
 		}
 	}
 
+	/**
+	 * Whether the callback is quiescing and has delivered everything, including what
+	 * it has already taken from a queue.
+	 * 
+	 * @return true if nothing is queued and no delivery is running
+	 */
 	public boolean isQuiesced() {
-		return (isQuiescing() && areQueuesEmpty());
+		// The queues first: delivering is set before something is taken from them
+		return (isQuiescing() && areQueuesEmpty() && !delivering);
 	}
 
 	private void handleMessage(MqttPublish publishMessage) throws Exception {
