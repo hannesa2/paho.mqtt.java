@@ -336,10 +336,16 @@ public class CommsSender implements Runnable {
 		} else {
 			mex = (MqttException)ex;
 		}
+		boolean stopping;
 		synchronized (lifecycle) {
+			stopping = target_state == State.STOPPED;
 			target_state = State.STOPPED;
 		}
-		clientComms.shutdownConnection(null, mex, null);
+		// If this sender was asked to stop, its connection is already being shut down. That
+		// may have given up waiting for it, and the client may be connected again.
+		if (!stopping) {
+			clientComms.shutdownConnection(null, mex, null);
+		}
 	}
 
 	public boolean isRunning() {

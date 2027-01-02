@@ -377,7 +377,11 @@ public class CommsCallback implements Runnable {
 				// @TRACE 714=callback threw exception
 				log.fine(CLASS_NAME, methodName, "714", null, ex);
 
-				clientComms.shutdownConnection(null, new MqttException(ex), null);
+				// If the callback was stopped meanwhile, its connection has already been shut
+				// down, and the client may be connecting again
+				if (isRunning()) {
+					clientComms.shutdownConnection(null, new MqttException(ex), null);
+				}
 			} finally {
 
 			    synchronized (spaceAvailable) {

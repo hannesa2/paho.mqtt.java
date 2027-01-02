@@ -344,11 +344,18 @@ public class CommsReceiver implements Runnable {
 				catch (MqttException ex) {
 					// @TRACE 856=Stopping, MQttException
 					log.fine(CLASS_NAME, methodName, "856", null, ex);
+					boolean stopping;
 					synchronized (lifecycle) {
+						stopping = target_state == State.STOPPED;
 						target_state = State.STOPPED;
 					}
-					// Token maybe null but that is handled in shutdown
-					clientComms.shutdownConnection(token, ex, null);
+					// If this receiver was asked to stop, its connection is already being shut
+					// down. That may have given up waiting for it, and the client may be
+					// connected again.
+					if (!stopping) {
+						// Token maybe null but that is handled in shutdown
+						clientComms.shutdownConnection(token, ex, null);
+					}
 				} 
 				catch (IOException ioe) {
 					// @TRACE 853=Stopping due to IOException
