@@ -791,35 +791,42 @@ public class CommsCallback implements Runnable {
 	}
 
 	public void removeMessageListeners() {
-		this.callbackMap.clear();
-		this.subscriptionIdMap.clear();
-		this.callbackTopicMap.clear();
+		synchronized (callbackMap) { // see deliverMessage()
+			this.callbackMap.clear();
+			this.subscriptionIdMap.clear();
+			this.callbackTopicMap.clear();
+		}
 	}
 
 	protected boolean deliverMessage(String topicName, int messageId, MqttMessage aMessage) throws Exception {
 		boolean delivered = false;
 		String methodName = "deliverMessage";
 
-		if (aMessage.getProperties().getSubscriptionIdentifiers().isEmpty()) {
-			// No Subscription IDs, use topic filter matching
-			for (Map.Entry<String, Integer> entry : this.callbackTopicMap.entrySet()) {
-				if (MqttTopicValidator.isMatched(entry.getKey(), topicName)) {
-					aMessage.setId(messageId);
-					this.callbackMap.get(entry.getValue()).messageArrived(topicName, aMessage);
-					delivered = true;
+		// Find all listeners before calling the first one: if the connection is shut down
+		// during the delivery, they can be removed before it ends
+		ArrayList<IMqttMessageListener> listeners = new ArrayList<>();
+		synchronized (callbackMap) {
+			if (aMessage.getProperties().getSubscriptionIdentifiers().isEmpty()) {
+				// No Subscription IDs, use topic filter matching
+				for (Map.Entry<String, Integer> entry : this.callbackTopicMap.entrySet()) {
+					if (MqttTopicValidator.isMatched(entry.getKey(), topicName)) {
+						listeners.add(this.callbackMap.get(entry.getValue()));
+					}
 				}
-			}
 
-		} else {
-			// We have Subscription IDs
-			for (Integer subId : aMessage.getProperties().getSubscriptionIdentifiers()) {
-				if (this.subscriptionIdMap.containsKey(subId)) {
-					Integer callbackId = this.subscriptionIdMap.get(subId);
-					aMessage.setId(messageId);
-					this.callbackMap.get(callbackId).messageArrived(topicName, aMessage);
-					delivered = true;
+			} else {
+				// We have Subscription IDs
+				for (Integer subId : aMessage.getProperties().getSubscriptionIdentifiers()) {
+					if (this.subscriptionIdMap.containsKey(subId)) {
+						listeners.add(this.callbackMap.get(this.subscriptionIdMap.get(subId)));
+					}
 				}
 			}
+		}
+		for (IMqttMessageListener listener : listeners) {
+			aMessage.setId(messageId);
+			listener.messageArrived(topicName, aMessage);
+			delivered = true;
 		}
 
 		/*
