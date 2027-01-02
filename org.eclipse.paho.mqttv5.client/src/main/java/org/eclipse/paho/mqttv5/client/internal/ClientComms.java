@@ -330,6 +330,11 @@ public class ClientComms {
 				this.mqttConnection.setKeepAliveSeconds(conOptions.getKeepAliveInterval());
 				this.clientState.setCleanStart(conOptions.isCleanStart());
 
+				// The workers of the last connection have been stopped. One of them may still be
+				// running disconnected(), and a shutdown of this attempt must not wait for it.
+				receiver = null;
+				sender = null;
+
 				tokenStore.open();
 				ConnectBG conbg = new ConnectBG(this, token, connect, executorService);
 				conbg.start();
